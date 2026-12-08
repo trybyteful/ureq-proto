@@ -19,9 +19,9 @@ impl Reply<SendBody> {
     ///
     /// **Important**
     ///
-    /// To indicate that the body is fully sent, you call write with an `input` parameter set to `&[]`.
-    /// This ends the `transfer-encoding: chunked` (or a close delimited HTTP/1.0 body) and ensures
-    /// the state is correct to proceed.
+    /// To indicate that the body is fully sent, call [`Self::finish`], or call write with an
+    /// `input` parameter set to `&[]`. This ends the `transfer-encoding: chunked` (or a close
+    /// delimited HTTP/1.0 body) and ensures the state is correct to proceed.
     pub fn write(&mut self, input: &[u8], output: &mut [u8]) -> Result<(usize, usize), Error> {
         let mut w = Writer::new(output);
 
@@ -43,6 +43,24 @@ impl Reply<SendBody> {
         let output_used = w.len();
 
         Ok((input_used, output_used))
+    }
+
+    /// End the response body.
+    ///
+    /// This does the same as `write()` with an `input` of `&[]`. The result is the number of
+    /// bytes written to `output`. Check [`Self::is_finished`] after the call.
+    ///
+    /// * A `transfer-encoding: chunked` body gets its last chunk, which needs 5 bytes of
+    ///   `output`. With less output, nothing is written and the body stays open. Call
+    ///   `finish()` again with more output.
+    /// * A close delimited HTTP/1.0 body ends, and nothing is written.
+    /// * A body with a `content-length` ends only when all its bytes are written. If bytes
+    ///   are left, `finish()` writes nothing and does not end the body, and a second call
+    ///   does not help.
+    pub fn finish(&mut self, output: &mut [u8]) -> Result<usize, Error> {
+        let (_, output_used) = self.write(&[], output)?;
+
+        Ok(output_used)
     }
 
     /// Helper to avoid copying memory.
@@ -98,7 +116,8 @@ impl Reply<SendBody> {
     ///
     /// For responses with a `content-length` header set, this will only become `true` once the
     /// number of bytes communicated have been sent. For chunked transfer and close delimited
-    /// HTTP/1.0 bodies, this becomes `true` after calling `write()` with an input of `&[]`.
+    /// HTTP/1.0 bodies, this becomes `true` after `finish()`, or after `write()` with an input of
+    /// `&[]`.
     pub fn is_finished(&self) -> bool {
         self.inner.state.writer.as_ref().unwrap().is_ended()
     }

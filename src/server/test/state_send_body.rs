@@ -326,3 +326,51 @@ fn chunked_finish_waits_for_output_capacity() {
 
     let _cleanup = scenario.proceed();
 }
+
+#[test]
+fn finish_ends_a_chunked_body() {
+    let mut scenario = Scenario::builder()
+        .get("/path")
+        .response(
+            http::Response::builder()
+                .header("transfer-encoding", "chunked")
+                .body(())
+                .unwrap(),
+        )
+        .build()
+        .to_send_body();
+
+    let mut output = [0u8; 64];
+    scenario.write(b"hi", &mut output).unwrap();
+
+    // Fewer than 5 bytes available: the body stays open.
+    let mut short = [0u8; 4];
+    assert_eq!(scenario.finish(&mut short).unwrap(), 0);
+    assert!(!scenario.is_finished());
+
+    let output_used = scenario.finish(&mut output).unwrap();
+    assert_eq!(&output[..output_used], b"0\r\n\r\n");
+    assert!(scenario.is_finished());
+}
+
+#[test]
+fn finish_does_not_end_a_short_content_length_body() {
+    let mut scenario = Scenario::builder()
+        .get("/path")
+        .response(
+            http::Response::builder()
+                .status(200)
+                .header("content-length", "3")
+                .body(())
+                .unwrap(),
+        )
+        .build()
+        .to_send_body();
+
+    let mut output = [0u8; 64];
+    assert_eq!(scenario.finish(&mut output).unwrap(), 0);
+    assert!(!scenario.is_finished());
+
+    scenario.write(b"abc", &mut output).unwrap();
+    assert!(scenario.is_finished());
+}
