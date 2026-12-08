@@ -1,10 +1,10 @@
 use core::str;
 
 use crate::Error;
-use crate::util::find_crlf;
+use crate::util::{after_quoted_string, find_crlf, is_token, trim_ows};
 
-/// Max number of bytes before the first `;` of a chunk-size line: the chunk size and any
-/// whitespace around it.
+/// Max number of bytes before the first `;` of a chunk-size line, or of the whole line when
+/// it has no `;`: the chunk size and the spaces and tabs after it.
 const MAX_SIZE_LEN: usize = 20;
 
 /// Max length of a chunk-size line, with chunk extensions and without the CRLF.
@@ -76,13 +76,15 @@ impl Dechunker {
     fn read_size(&mut self, src: &[u8], pos: &mut Pos) -> Result<bool, Error> {
         let src = &src[pos.index_in..];
 
-        let line_end = find_crlf(src);
-
-        // Without a CRLF, a CR as the last byte can be the start of the CRLF, so it is not
-        // part of the line.
-        let line = match line_end {
-            Some(i) => &src[..i],
-            None => src.strip_suffix(b"\r").unwrap_or(src),
+        // The line ends at the first CR or LF. Only a CRLF is a line end.
+        let (line, complete) = match src.iter().position(|c| matches!(c, b'\r' | b'\n')) {
+            None => (src, false),
+            Some(i) => match &src[i..] {
+                [b'\r', b'\n', ..] => (&src[..i], true),
+                // The LF can come with the next input.
+                [b'\r'] => (&src[..i], false),
+                _ => return Err(Error::ChunkExpectedCrLf),
+            },
         };
 
         // The size ends where a chunk extension starts.
@@ -93,17 +95,29 @@ impl Dechunker {
             return Err(Error::ChunkExpectedCrLf);
         }
 
-        let Some(i) = line_end else {
+        if !complete {
             return Ok(false);
-        };
+        }
 
-        let len_str = str::from_utf8(&src[..len_end])
+        let (size, ext) = line.split_at(len_end);
+
+        // Spaces and tabs can follow the size (the BWS of RFC 9112 section 7.1.1).
+        let len_str = str::from_utf8(size)
             .map_err(|_| Error::ChunkLenNotAscii)?
-            .trim();
+            .trim_end_matches([' ', '\t']);
+
+        // `from_str_radix` also accepts a leading `+`.
+        if !len_str.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(Error::ChunkLenNotANumber);
+        }
 
         let len = usize::from_str_radix(len_str, 16).map_err(|_| Error::ChunkLenNotANumber)?;
 
-        pos.index_in += i + 2;
+        if !valid_chunk_ext(ext) {
+            return Err(Error::ChunkBadExtension);
+        }
+
+        pos.index_in += line.len() + 2;
         *self = if len == 0 {
             Self::Ending
         } else {
@@ -187,6 +201,44 @@ impl Dechunker {
         *self = Self::Ending;
 
         Ok(true)
+    }
+}
+
+/// Whether `ext` is the chunk extensions of a chunk-size line (RFC 9112 section 7.1.1):
+/// `*( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )`. Spaces and tabs can also
+/// come before the end of the line.
+fn valid_chunk_ext(mut ext: &[u8]) -> bool {
+    loop {
+        ext = trim_ows(ext);
+        if ext.is_empty() {
+            return true;
+        }
+        let Some(rest) = ext.strip_prefix(b";") else {
+            return false;
+        };
+        ext = trim_ows(rest);
+        let len = ext.iter().take_while(|b| is_token(**b)).count();
+        if len == 0 {
+            return false;
+        }
+        ext = trim_ows(&ext[len..]);
+        // A name with no value is a complete extension.
+        let Some(rest) = ext.strip_prefix(b"=") else {
+            continue;
+        };
+        ext = trim_ows(rest);
+        if let Some(rest) = ext.strip_prefix(b"\"") {
+            let Some(rest) = after_quoted_string(rest) else {
+                return false;
+            };
+            ext = rest;
+            continue;
+        }
+        let len = ext.iter().take_while(|b| is_token(**b)).count();
+        if len == 0 {
+            return false;
+        }
+        ext = &ext[len..];
     }
 }
 
@@ -303,6 +355,100 @@ mod test {
             Dechunker::new().parse_input(&line, &mut b),
             Err(Error::ChunkExpectedCrLf)
         );
+    }
+
+    #[test]
+    fn test_dechunk_size_must_be_hex_digits() {
+        let inputs: [&[u8]; 6] = [
+            b"+5\r\n",
+            b" 5\r\n",
+            b"5\x0c\r\n",
+            "5\u{a0}\r\n".as_bytes(),
+            b"+5;x\r\n",
+            b"\r\n",
+        ];
+        for input in inputs {
+            let mut b = [0; 1024];
+            assert_eq!(
+                Dechunker::new().parse_input(input, &mut b),
+                Err(Error::ChunkLenNotANumber),
+                "input: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dechunk_spaces_and_tabs_after_size_are_accepted() -> Result<(), Error> {
+        let mut b = [0; 1024];
+
+        let mut d = Dechunker::new();
+        assert_eq!(d.parse_input(b"5 \t\r\n", &mut b)?, (5, 0));
+        assert_eq!(d.left(), 5);
+
+        let mut d = Dechunker::new();
+        assert_eq!(d.parse_input(b"5 ;x\r\n", &mut b)?, (6, 0));
+        assert_eq!(d.left(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn test_dechunk_valid_chunk_extensions_are_accepted() -> Result<(), Error> {
+        let inputs: [&[u8]; 6] = [
+            b"5;a\r\n",
+            b"5;a=b\r\n",
+            b"5;a;b=c\r\n",
+            b"5 ; a = b ; c \r\n",
+            b"5;a=\"b c;d\\\"e\"\r\n",
+            b"5;a=\"\"\r\n",
+        ];
+        for input in inputs {
+            let mut d = Dechunker::new();
+            let mut b = [0; 1024];
+            assert_eq!(
+                d.parse_input(input, &mut b)?,
+                (input.len(), 0),
+                "input: {input:?}"
+            );
+            assert_eq!(d.left(), 5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_dechunk_bad_chunk_extensions_are_rejected() {
+        let inputs: [&[u8]; 10] = [
+            b"5;\r\n",
+            b"5;;a\r\n",
+            b"5;a=\r\n",
+            b"5;a b\r\n",
+            b"5;a=b=c\r\n",
+            b"5;a@b\r\n",
+            b"5;a\x00b\r\n",
+            b"5;a=\"b\r\n",
+            b"5;a=\"b\x00\"\r\n",
+            b"5;a=\"b\"c\r\n",
+        ];
+        for input in inputs {
+            let mut b = [0; 1024];
+            assert_eq!(
+                Dechunker::new().parse_input(input, &mut b),
+                Err(Error::ChunkBadExtension),
+                "input: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dechunk_bare_cr_or_lf_in_size_line_is_rejected() {
+        let inputs: [&[u8]; 4] = [b"5\n", b"5;a\nb\r\n", b"5\rX", b"5;a\rb\r\n"];
+        for input in inputs {
+            let mut b = [0; 1024];
+            assert_eq!(
+                Dechunker::new().parse_input(input, &mut b),
+                Err(Error::ChunkExpectedCrLf),
+                "input: {input:?}"
+            );
+        }
     }
 
     #[test]

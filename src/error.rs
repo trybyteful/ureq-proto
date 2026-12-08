@@ -23,6 +23,7 @@ pub enum Error {
     ChunkLenNotAscii,
     ChunkLenNotANumber,
     ChunkExpectedCrLf,
+    ChunkBadExtension,
     BodyContentAfterFinish,
     BodyLargerThanContentLength,
     BodyNotAllowed,
@@ -76,6 +77,7 @@ impl fmt::Display for Error {
             Error::ChunkLenNotAscii => write!(f, "chunk length is not ascii"),
             Error::ChunkLenNotANumber => write!(f, "chunk length cannot be read as a number"),
             Error::ChunkExpectedCrLf => write!(f, "chunk expected crlf as next character"),
+            Error::ChunkBadExtension => write!(f, "chunk extension is malformed"),
             Error::BodyContentAfterFinish => {
                 write!(f, "attempt to stream body after sending finish (&[])")
             }
@@ -426,6 +428,13 @@ mod tests_client {
     fn test_chunk_expected_crlf() {
         let err = test_chunk_error(b"5abcdefghijabcdefghijabcdefghij\r\n");
         assert!(matches!(err, Error::ChunkExpectedCrLf));
+    }
+
+    // ChunkBadExtension
+    #[test]
+    fn test_chunk_bad_extension() {
+        let err = test_chunk_error(b"4;=x\r\ndata\r\n");
+        assert!(matches!(err, Error::ChunkBadExtension));
     }
 
     // BodyContentAfterFinish
