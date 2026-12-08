@@ -24,6 +24,7 @@ pub enum Error {
     ChunkLenNotANumber,
     ChunkExpectedCrLf,
     ChunkBadExtension,
+    ChunkBadTrailer,
     BodyContentAfterFinish,
     BodyLargerThanContentLength,
     BodyNotAllowed,
@@ -78,6 +79,7 @@ impl fmt::Display for Error {
             Error::ChunkLenNotANumber => write!(f, "chunk length cannot be read as a number"),
             Error::ChunkExpectedCrLf => write!(f, "chunk expected crlf as next character"),
             Error::ChunkBadExtension => write!(f, "chunk extension is malformed"),
+            Error::ChunkBadTrailer => write!(f, "chunk trailer field is malformed"),
             Error::BodyContentAfterFinish => {
                 write!(f, "attempt to stream body after sending finish (&[])")
             }
@@ -435,6 +437,13 @@ mod tests_client {
     fn test_chunk_bad_extension() {
         let err = test_chunk_error(b"4;=x\r\ndata\r\n");
         assert!(matches!(err, Error::ChunkBadExtension));
+    }
+
+    // ChunkBadTrailer
+    #[test]
+    fn test_chunk_bad_trailer() {
+        let err = test_chunk_error(b"0\r\nnot a field\r\n\r\n");
+        assert!(matches!(err, Error::ChunkBadTrailer));
     }
 
     // BodyContentAfterFinish
