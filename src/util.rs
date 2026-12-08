@@ -2,12 +2,6 @@ use std::fmt;
 use std::io::{self, Cursor};
 use std::ops::{Deref, DerefMut};
 
-pub(crate) fn find_crlf(b: &[u8]) -> Option<usize> {
-    let cr = b.iter().position(|c| *c == b'\r')?;
-    let maybe_lf = b.get(cr + 1)?;
-    if *maybe_lf == b'\n' { Some(cr) } else { None }
-}
-
 /// Strip optional whitespace (SP / HTAB) from both ends.
 pub(crate) fn trim_ows(mut b: &[u8]) -> &[u8] {
     while let [b' ' | b'\t', rest @ ..] = b {

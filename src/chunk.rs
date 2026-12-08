@@ -1,7 +1,7 @@
 use core::str;
 
 use crate::Error;
-use crate::util::{after_quoted_string, find_crlf, is_token, trim_ows};
+use crate::util::{after_quoted_string, is_token, trim_ows};
 
 /// Max number of bytes before the first `;` of a chunk-size line, or of the whole line when
 /// it has no `;`: the chunk size and the spaces and tabs after it.
@@ -9,6 +9,9 @@ const MAX_SIZE_LEN: usize = 20;
 
 /// Max length of a chunk-size line, with chunk extensions and without the CRLF.
 const MAX_SIZE_LINE_LEN: usize = 256;
+
+/// Max length of a line of the trailer section, without the CRLF.
+const MAX_TRAILER_LINE_LEN: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dechunker {
@@ -76,16 +79,7 @@ impl Dechunker {
     fn read_size(&mut self, src: &[u8], pos: &mut Pos) -> Result<bool, Error> {
         let src = &src[pos.index_in..];
 
-        // The line ends at the first CR or LF. Only a CRLF is a line end.
-        let (line, complete) = match src.iter().position(|c| matches!(c, b'\r' | b'\n')) {
-            None => (src, false),
-            Some(i) => match &src[i..] {
-                [b'\r', b'\n', ..] => (&src[..i], true),
-                // The LF can come with the next input.
-                [b'\r'] => (&src[..i], false),
-                _ => return Err(Error::ChunkExpectedCrLf),
-            },
-        };
+        let (line, complete) = next_line(src)?;
 
         // The size ends where a chunk extension starts.
         let len_end = line.iter().position(|c| *c == b';').unwrap_or(line.len());
@@ -101,9 +95,12 @@ impl Dechunker {
 
         let (size, ext) = line.split_at(len_end);
 
-        // Spaces and tabs can follow the size (the BWS of RFC 9112 section 7.1.1).
+        // RFC 9112 section 7.1.1 permits spaces and tabs after the size only before a `;`.
+        // They are accepted before the CRLF also, because real senders pad the size.
         let len_str = str::from_utf8(size)
-            .map_err(|_| Error::ChunkLenNotAscii)?
+            .ok()
+            .filter(|s| s.is_ascii())
+            .ok_or(Error::ChunkLenNotAscii)?
             .trim_end_matches([' ', '\t']);
 
         // `from_str_radix` also accepts a leading `+`.
@@ -171,16 +168,14 @@ impl Dechunker {
     fn trailer_or_ended(&mut self, src: &[u8], pos: &mut Pos) -> Result<bool, Error> {
         let src = &src[pos.index_in..];
 
-        let i = match find_crlf(src) {
-            Some(v) => v,
-            None => return Ok(false),
+        let Some(line) = trailer_line(src)? else {
+            return Ok(false);
         };
 
-        if i == 0 {
+        if line.is_empty() {
             pos.index_in += 2;
             *self = Self::Ended;
         } else {
-            // Non-crlf before
             *self = Self::Trailer;
         }
 
@@ -190,18 +185,60 @@ impl Dechunker {
     fn trailer(&mut self, src: &[u8], pos: &mut Pos) -> Result<bool, Error> {
         let src = &src[pos.index_in..];
 
-        let i = match find_crlf(src) {
-            Some(v) => v,
-            None => return Ok(false),
+        let Some(line) = trailer_line(src)? else {
+            return Ok(false);
         };
-        assert!(i > 0);
+
+        if !valid_trailer_field(line) {
+            return Err(Error::ChunkBadTrailer);
+        }
 
         // advance the trailer, and 2 for the crlf.
-        pos.index_in += i + 2;
+        pos.index_in += line.len() + 2;
         *self = Self::Ending;
 
         Ok(true)
     }
+}
+
+/// The part of the next line that is in `src`, without its line end, and whether the line
+/// end is in `src` also. The line ends at the first CR or LF. Only a CRLF is a line end.
+fn next_line(src: &[u8]) -> Result<(&[u8], bool), Error> {
+    match src.iter().position(|c| matches!(c, b'\r' | b'\n')) {
+        None => Ok((src, false)),
+        Some(i) => match &src[i..] {
+            [b'\r', b'\n', ..] => Ok((&src[..i], true)),
+            // The LF can come with the next input.
+            [b'\r'] => Ok((&src[..i], false)),
+            _ => Err(Error::ChunkExpectedCrLf),
+        },
+    }
+}
+
+/// The next line of the trailer section, or `None` when its line end is not in `src`.
+fn trailer_line(src: &[u8]) -> Result<Option<&[u8]>, Error> {
+    let (line, complete) = next_line(src)?;
+
+    // More input cannot make a line shorter, so do not wait for the CRLF.
+    if line.len() > MAX_TRAILER_LINE_LEN {
+        return Err(Error::ChunkExpectedCrLf);
+    }
+
+    Ok(complete.then_some(line))
+}
+
+/// Whether `line` is a field line of a trailer section (RFC 9112 section 5):
+/// `field-name ":" OWS field-value OWS`. No whitespace can come before the `:`.
+fn valid_trailer_field(line: &[u8]) -> bool {
+    let name_len = line.iter().take_while(|b| is_token(**b)).count();
+    let Some(value) = line[name_len..].strip_prefix(b":") else {
+        return false;
+    };
+
+    name_len > 0
+        && value
+            .iter()
+            .all(|b| matches!(b, b'\t' | b' ' | 0x21..=0x7e | 0x80..=0xff))
 }
 
 /// Whether `ext` is the chunk extensions of a chunk-size line (RFC 9112 section 7.1.1):
@@ -359,19 +396,25 @@ mod test {
 
     #[test]
     fn test_dechunk_size_must_be_hex_digits() {
-        let inputs: [&[u8]; 6] = [
-            b"+5\r\n",
-            b" 5\r\n",
-            b"5\x0c\r\n",
-            "5\u{a0}\r\n".as_bytes(),
-            b"+5;x\r\n",
-            b"\r\n",
-        ];
+        let inputs: [&[u8]; 5] = [b"+5\r\n", b" 5\r\n", b"5\x0c\r\n", b"+5;x\r\n", b"\r\n"];
         for input in inputs {
             let mut b = [0; 1024];
             assert_eq!(
                 Dechunker::new().parse_input(input, &mut b),
                 Err(Error::ChunkLenNotANumber),
+                "input: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dechunk_size_must_be_ascii() {
+        let inputs: [&[u8]; 2] = [b"5\xa0\r\n", "5\u{a0}\r\n".as_bytes()];
+        for input in inputs {
+            let mut b = [0; 1024];
+            assert_eq!(
+                Dechunker::new().parse_input(input, &mut b),
+                Err(Error::ChunkLenNotAscii),
                 "input: {input:?}"
             );
         }
@@ -492,6 +535,97 @@ mod test {
         assert_eq!(d.parse_input(b"\r\n", &mut b)?, (2, 0));
         assert!(d.is_on_chunk_boundary());
         Ok(())
+    }
+
+    #[test]
+    fn test_dechunk_trailer_fields_are_accepted() -> Result<(), Error> {
+        let inputs: [&[u8]; 4] = [
+            b"0\r\nx-a: b\r\n\r\n",
+            b"0\r\nx-a:\r\n\r\n",
+            b"0\r\nx-a: b c\t\r\n\r\n",
+            b"0\r\nx-a: b\r\ny: \xa0\r\n\r\n",
+        ];
+        for input in inputs {
+            let mut d = Dechunker::new();
+            let mut b = [0; 1024];
+            assert_eq!(
+                d.parse_input(input, &mut b)?,
+                (input.len(), 0),
+                "input: {input:?}"
+            );
+            assert!(d.is_ended());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_dechunk_bad_trailer_fields_are_rejected() {
+        let inputs: [&[u8]; 6] = [
+            b"0\r\nnot a field\r\n\r\n",
+            b"0\r\n: v\r\n\r\n",
+            b"0\r\nx : v\r\n\r\n",
+            b"0\r\n x: v\r\n\r\n",
+            b"0\r\nx: a\x00b\r\n\r\n",
+            b"0\r\nx: a\x7fb\r\n\r\n",
+        ];
+        for input in inputs {
+            let mut b = [0; 1024];
+            assert_eq!(
+                Dechunker::new().parse_input(input, &mut b),
+                Err(Error::ChunkBadTrailer),
+                "input: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dechunk_bare_cr_or_lf_in_trailer_section_is_rejected() {
+        let inputs: [&[u8]; 4] = [
+            b"0\r\n\nx: a\r\n\r\n",
+            b"0\r\nx: a\ny: b\r\n\r\n",
+            b"0\r\nx: a\ry",
+            b"0\r\n\rx",
+        ];
+        for input in inputs {
+            let mut b = [0; 1024];
+            assert_eq!(
+                Dechunker::new().parse_input(input, &mut b),
+                Err(Error::ChunkExpectedCrLf),
+                "input: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dechunk_longest_trailer_line_is_accepted() -> Result<(), Error> {
+        let mut input = b"0\r\nx: ".to_vec();
+        input.resize(3 + 4096, b'a');
+        input.push(b'\r');
+
+        let mut d = Dechunker::new();
+        let mut b = [0; 1024];
+        assert_eq!(d.parse_input(&input, &mut b)?, (3, 0));
+        input.extend_from_slice(b"\n\r\n");
+        assert_eq!(d.parse_input(&input[3..], &mut b)?, (4096 + 4, 0));
+        assert!(d.is_ended());
+        Ok(())
+    }
+
+    #[test]
+    fn test_dechunk_trailer_line_over_the_limit_is_rejected() {
+        let mut input = b"0\r\nx: ".to_vec();
+        input.resize(3 + 4097, b'a');
+
+        let mut b = [0; 1024];
+        assert_eq!(
+            Dechunker::new().parse_input(&input, &mut b),
+            Err(Error::ChunkExpectedCrLf)
+        );
+        input.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(
+            Dechunker::new().parse_input(&input, &mut b),
+            Err(Error::ChunkExpectedCrLf)
+        );
     }
 
     #[test]
