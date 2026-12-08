@@ -115,9 +115,10 @@ impl Reply<SendBody> {
     /// Check whether the response body is fully sent.
     ///
     /// For responses with a `content-length` header set, this will only become `true` once the
-    /// number of bytes communicated have been sent. For chunked transfer and close delimited
-    /// HTTP/1.0 bodies, this becomes `true` after `finish()`, or after `write()` with an input of
-    /// `&[]`.
+    /// number of bytes communicated have been sent. For a chunked body, this becomes `true`
+    /// after a `finish()` call, or a `write()` with an input of `&[]`, whose `output` has space
+    /// for the last chunk. See [`Self::finish`]. For a close delimited HTTP/1.0 body, such a
+    /// call always makes it `true`.
     pub fn is_finished(&self) -> bool {
         self.inner.state.writer.as_ref().unwrap().is_ended()
     }
