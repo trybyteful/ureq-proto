@@ -8,6 +8,71 @@ pub(crate) fn find_crlf(b: &[u8]) -> Option<usize> {
     if *maybe_lf == b'\n' { Some(cr) } else { None }
 }
 
+/// Strip optional whitespace (SP / HTAB) from both ends.
+pub(crate) fn trim_ows(mut b: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = b {
+        b = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = b {
+        b = rest;
+    }
+    b
+}
+
+/// Whether the byte is a `tchar` of a token (RFC 9110 section 5.6.2).
+pub(crate) fn is_token(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// The bytes after a quoted string (RFC 9110 section 5.6.4). `bytes` starts after the
+/// opening quote. `None` when the string has a byte that is not permitted, or no end.
+pub(crate) fn after_quoted_string(bytes: &[u8]) -> Option<&[u8]> {
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            if !(b == b'\t' || b == b' ' || (0x21..=0x7e).contains(&b) || b >= 0x80) {
+                return None;
+            }
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if b == b'"' {
+            return Some(&bytes[i + 1..]);
+        }
+        if !(b == b'\t'
+            || b == b' '
+            || b == 0x21
+            || (0x23..=0x5b).contains(&b)
+            || (0x5d..=0x7e).contains(&b)
+            || b >= 0x80)
+        {
+            return None;
+        }
+    }
+    None
+}
+
 pub(crate) fn compare_lowercase_ascii(a: &str, lowercased: &str) -> bool {
     if a.len() != lowercased.len() {
         return false;

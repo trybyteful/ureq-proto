@@ -7,7 +7,9 @@ use crate::Error;
 use crate::chunk::Dechunker;
 #[cfg(feature = "client")]
 use crate::ext::HeaderIterExt;
-use crate::util::{Writer, log_data};
+use crate::util::{Writer, log_data, trim_ows};
+#[cfg(feature = "server")]
+use crate::util::{after_quoted_string, is_token};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct BodyWriter {
@@ -592,17 +594,6 @@ pub(crate) fn parse_content_length_value(value: &[u8]) -> Result<u64, Error> {
         .ok_or(Error::BadContentLengthHeader)
 }
 
-/// Strip optional whitespace (SP / HTAB) from both ends.
-fn trim_ows(mut b: &[u8]) -> &[u8] {
-    while let [b' ' | b'\t', rest @ ..] = b {
-        b = rest;
-    }
-    while let [rest @ .., b' ' | b'\t'] = b {
-        b = rest;
-    }
-    b
-}
-
 /// Validate the `Transfer-Encoding` of a request across all of its header lines.
 ///
 /// Returns whether the request body is chunked. The only coding we decode is
@@ -695,28 +686,6 @@ fn transfer_element_is_chunked(element: &[u8]) -> Result<bool, Error> {
 }
 
 #[cfg(feature = "server")]
-fn is_token(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-#[cfg(feature = "server")]
 fn valid_transfer_parameters(mut params: &[u8]) -> bool {
     loop {
         params = trim_ows(params);
@@ -749,37 +718,6 @@ fn valid_transfer_parameters(mut params: &[u8]) -> bool {
         }
         params = &params[len..];
     }
-}
-
-#[cfg(feature = "server")]
-fn after_quoted_string(bytes: &[u8]) -> Option<&[u8]> {
-    let mut escaped = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if escaped {
-            if !(b == b'\t' || b == b' ' || (0x21..=0x7e).contains(&b) || b >= 0x80) {
-                return None;
-            }
-            escaped = false;
-            continue;
-        }
-        if b == b'\\' {
-            escaped = true;
-            continue;
-        }
-        if b == b'"' {
-            return Some(&bytes[i + 1..]);
-        }
-        if !(b == b'\t'
-            || b == b' '
-            || b == 0x21
-            || (0x23..=0x5b).contains(&b)
-            || (0x5d..=0x7e).contains(&b)
-            || b >= 0x80)
-        {
-            return None;
-        }
-    }
-    None
 }
 
 #[cfg(test)]
