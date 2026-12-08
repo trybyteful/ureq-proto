@@ -3,6 +3,13 @@ use core::str;
 use crate::Error;
 use crate::util::find_crlf;
 
+/// Max number of bytes before the first `;` of a chunk-size line: the chunk size and any
+/// whitespace around it.
+const MAX_SIZE_LEN: usize = 20;
+
+/// Max length of a chunk-size line, with chunk extensions and without the CRLF.
+const MAX_SIZE_LINE_LEN: usize = 256;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dechunker {
     Size,
@@ -69,23 +76,27 @@ impl Dechunker {
     fn read_size(&mut self, src: &[u8], pos: &mut Pos) -> Result<bool, Error> {
         let src = &src[pos.index_in..];
 
-        const SANITY_CHECK: usize = 20;
+        let line_end = find_crlf(src);
 
-        let i = match find_crlf(src) {
-            Some(v) => v,
-            // A size line of SANITY_CHECK bytes and its CRLF fit in SANITY_CHECK + 2
-            // bytes. With that much input and no CRLF, more input cannot help.
-            None if src.len() > SANITY_CHECK + 1 => return Err(Error::ChunkExpectedCrLf),
-            None => return Ok(false),
+        // Without a CRLF, a CR as the last byte can be the start of the CRLF, so it is not
+        // part of the line.
+        let line = match line_end {
+            Some(i) => &src[..i],
+            None => src.strip_suffix(b"\r").unwrap_or(src),
         };
 
-        // Some sanity check for how long the chunk length is
-        if i > SANITY_CHECK {
+        // The size ends where a chunk extension starts.
+        let len_end = line.iter().position(|c| *c == b';').unwrap_or(line.len());
+
+        // More input cannot make a line shorter, so do not wait for the CRLF.
+        if len_end > MAX_SIZE_LEN || line.len() > MAX_SIZE_LINE_LEN {
             return Err(Error::ChunkExpectedCrLf);
         }
-        let maybe_meta = src.iter().take(100).position(|c| *c == b';');
 
-        let len_end = maybe_meta.unwrap_or(SANITY_CHECK + 1).min(i);
+        let Some(i) = line_end else {
+            return Ok(false);
+        };
+
         let len_str = str::from_utf8(&src[..len_end])
             .map_err(|_| Error::ChunkLenNotAscii)?
             .trim();
@@ -236,16 +247,69 @@ mod test {
     }
 
     #[test]
-    fn test_dechunk_size_line_without_end_is_rejected() {
+    fn test_dechunk_size_without_end_is_rejected() {
         let mut b = [0; 1024];
-        // The check is simple, not exact. It rejects at 22 bytes, which a 20 byte size line
-        // and its CRLF fill. 21 bytes wait for one more byte.
         assert_eq!(
-            Dechunker::new().parse_input(&[b'0'; 21], &mut b),
+            Dechunker::new().parse_input(&[b'0'; 20], &mut b),
             Ok((0, 0))
         );
         assert_eq!(
-            Dechunker::new().parse_input(&[b'0'; 22], &mut b),
+            Dechunker::new().parse_input(&[b'0'; 21], &mut b),
+            Err(Error::ChunkExpectedCrLf)
+        );
+    }
+
+    #[test]
+    fn test_dechunk_signed_chunk_extension_is_accepted() -> Result<(), Error> {
+        // The shape of a chunk-size line in the AWS SigV4 streaming format.
+        let mut line = b"400;chunk-signature=".to_vec();
+        line.extend_from_slice(&[b'a'; 64]);
+        line.extend_from_slice(b"\r\n");
+
+        let mut d = Dechunker::new();
+        let mut b = [0; 1024];
+        assert_eq!(d.parse_input(&line, &mut b)?, (86, 0));
+        assert_eq!(d.left(), 0x400);
+        Ok(())
+    }
+
+    #[test]
+    fn test_dechunk_long_chunk_extension_is_accepted() -> Result<(), Error> {
+        let mut line = b"5;".to_vec();
+        line.resize(256, b'x');
+        line.push(b'\r');
+
+        let mut d = Dechunker::new();
+        let mut b = [0; 1024];
+        assert_eq!(d.parse_input(&line, &mut b)?, (0, 0));
+        line.push(b'\n');
+        assert_eq!(d.parse_input(&line, &mut b)?, (258, 0));
+        assert_eq!(d.left(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn test_dechunk_chunk_extension_over_the_limit_is_rejected() {
+        let mut line = b"5;".to_vec();
+        line.resize(257, b'x');
+
+        let mut b = [0; 1024];
+        assert_eq!(
+            Dechunker::new().parse_input(&line, &mut b),
+            Err(Error::ChunkExpectedCrLf)
+        );
+        line.extend_from_slice(b"\r\n");
+        assert_eq!(
+            Dechunker::new().parse_input(&line, &mut b),
+            Err(Error::ChunkExpectedCrLf)
+        );
+    }
+
+    #[test]
+    fn test_dechunk_size_over_the_limit_with_extension_is_rejected() {
+        let mut b = [0; 1024];
+        assert_eq!(
+            Dechunker::new().parse_input(b"000000000000000000005;x\r\n", &mut b),
             Err(Error::ChunkExpectedCrLf)
         );
     }
