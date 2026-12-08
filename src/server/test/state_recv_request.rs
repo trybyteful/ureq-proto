@@ -43,6 +43,21 @@ fn malformed_request() {
 }
 
 #[test]
+fn http10_expect_100_continue_proceeds_to_recv_body() {
+    let mut reply = Reply::new().unwrap();
+
+    let input = b"POST /path HTTP/1.0\r\ncontent-length: 5\r\nexpect: 100-continue\r\n\r\n";
+    let (_, request) = reply.try_request(input).unwrap();
+    assert!(request.is_some());
+
+    // RFC 9110 section 10.1.1: no 100 Continue for an HTTP/1.0 request.
+    match reply.proceed().unwrap() {
+        RecvRequestResult::RecvBody(_) => {}
+        _ => panic!("Expected RecvBody state"),
+    }
+}
+
+#[test]
 fn proceed_to_send_100() {
     // Create a new Reply directly
     let mut reply = Reply::new().unwrap();
