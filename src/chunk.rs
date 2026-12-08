@@ -69,12 +69,15 @@ impl Dechunker {
     fn read_size(&mut self, src: &[u8], pos: &mut Pos) -> Result<bool, Error> {
         let src = &src[pos.index_in..];
 
+        const SANITY_CHECK: usize = 20;
+
         let i = match find_crlf(src) {
             Some(v) => v,
+            // A size line of SANITY_CHECK bytes and its CRLF fit in SANITY_CHECK + 2
+            // bytes. With that much input and no CRLF, more input cannot help.
+            None if src.len() > SANITY_CHECK + 1 => return Err(Error::ChunkExpectedCrLf),
             None => return Ok(false),
         };
-
-        const SANITY_CHECK: usize = 20;
 
         // Some sanity check for how long the chunk length is
         if i > SANITY_CHECK {
@@ -126,19 +129,18 @@ impl Dechunker {
     fn expect_crlf(&mut self, src: &[u8], pos: &mut Pos) -> Result<bool, Error> {
         let src = &src[pos.index_in..];
 
-        let i = match find_crlf(src) {
-            Some(v) => v,
-            None => return Ok(false),
-        };
+        match src {
+            [b'\r', b'\n', ..] => {
+                pos.index_in += 2;
+                *self = Self::Size;
 
-        if i > 0 {
-            return Err(Error::ChunkExpectedCrLf);
+                Ok(false)
+            }
+            // The CRLF is not complete yet.
+            [] | [b'\r'] => Ok(false),
+            // Only a CRLF can follow the data of a chunk.
+            _ => Err(Error::ChunkExpectedCrLf),
         }
-
-        pos.index_in += 2;
-        *self = Self::Size;
-
-        Ok(false)
     }
 
     fn trailer_or_ended(&mut self, src: &[u8], pos: &mut Pos) -> Result<bool, Error> {
@@ -230,6 +232,55 @@ mod test {
         assert_eq!(d.parse_input(b"\r\n", &mut b)?, (2, 0));
         assert!(d.is_ended());
         assert!(!d.is_ending());
+        Ok(())
+    }
+
+    #[test]
+    fn test_dechunk_size_line_without_end_is_rejected() {
+        let mut b = [0; 1024];
+        // The check is simple, not exact. It rejects at 22 bytes, which a 20 byte size line
+        // and its CRLF fill. 21 bytes wait for one more byte.
+        assert_eq!(
+            Dechunker::new().parse_input(&[b'0'; 21], &mut b),
+            Ok((0, 0))
+        );
+        assert_eq!(
+            Dechunker::new().parse_input(&[b'0'; 22], &mut b),
+            Err(Error::ChunkExpectedCrLf)
+        );
+    }
+
+    #[test]
+    fn test_dechunk_longest_size_line_is_accepted() -> Result<(), Error> {
+        let mut d = Dechunker::new();
+        let mut b = [0; 1024];
+        assert_eq!(d.parse_input(b"00000000000000000005\r", &mut b)?, (0, 0));
+        assert_eq!(d.parse_input(b"00000000000000000005\r\n", &mut b)?, (22, 0));
+        assert_eq!(d.left(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn test_dechunk_bytes_after_chunk_data_are_rejected() {
+        let mut b = [0; 1024];
+        assert_eq!(
+            Dechunker::new().parse_input(b"2\r\nOKX", &mut b),
+            Err(Error::ChunkExpectedCrLf)
+        );
+        assert_eq!(
+            Dechunker::new().parse_input(b"2\r\nOK\rX", &mut b),
+            Err(Error::ChunkExpectedCrLf)
+        );
+    }
+
+    #[test]
+    fn test_dechunk_partial_crlf_after_chunk_data_waits() -> Result<(), Error> {
+        let mut d = Dechunker::new();
+        let mut b = [0; 1024];
+        assert_eq!(d.parse_input(b"2\r\nOK\r", &mut b)?, (5, 2));
+        assert_eq!(d.parse_input(b"\r", &mut b)?, (0, 0));
+        assert_eq!(d.parse_input(b"\r\n", &mut b)?, (2, 0));
+        assert!(d.is_on_chunk_boundary());
         Ok(())
     }
 
